@@ -28,3 +28,36 @@ class NoGraph(Exception):
 
     status_code = 409
     code = "no_graph"
+
+
+class RevisionConflict(Exception):
+    """The caller's expected current revision is no longer current."""
+
+    status_code = 409
+    code = "revision_conflict"
+
+    def __init__(self, message: str, current_revision: int, expected_revision: int):
+        super().__init__(message)
+        self.current_revision = current_revision
+        self.expected_revision = expected_revision
+
+
+class UnknownRevision(Exception):
+    """A requested graph revision has no stored snapshot."""
+
+    status_code = 404
+    code = "unknown_revision"
+
+
+class InvalidRollbackTarget(Exception):
+    """The rollback target exists but cannot be rolled back to."""
+
+    status_code = 409
+    code = "invalid_rollback_target"
+
+
+class SnapshotIntegrityError(Exception):
+    """A stored snapshot is incomplete or internally inconsistent."""
+
+    status_code = 500
+    code = "snapshot_integrity_error"

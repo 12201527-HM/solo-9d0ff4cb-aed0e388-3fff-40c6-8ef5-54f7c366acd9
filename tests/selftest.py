@@ -454,6 +454,211 @@ def test_concurrency() -> None:
     )
 
 
+def test_graph_rollback() -> None:
+    print("[T6] revision snapshots & rollback")
+    reset()
+    request("POST", "/graph", GRAPH_V1)          # revision 1
+    request("POST", "/reports", {"service": "D", "seq": 1, "status": "fault"})
+    request("POST", "/reports", {"service": "Y", "seq": 4, "status": "fault"})
+    request("POST", "/graph", GRAPH_V2)          # revision 2 (Y dropped)
+    request("POST", "/reports", {"service": "D", "seq": 2, "status": "recover"})
+    request("POST", "/reports", {"service": "B", "seq": 8, "status": "fault"})
+    request("POST", "/reports", {"service": "A", "seq": 1, "status": "fault"})
+    request("POST", "/reports", {"service": "X", "seq": 1, "status": "fault"})
+
+    # Snapshot list is newest-first and complete, one entry per revision.
+    status, body = request("GET", "/graph/snapshots")
+    revs = [s["revision"] for s in body["snapshots"]]
+    check("snapshot list available and newest-first", status == 200 and revs == [2, 1], str(body))
+    check("snapshot list marks current revision", body["current_revision"] == 2, str(body))
+    check(
+        "snapshot metadata records operation and counts",
+        all(s["operation"] == "replace" and s["service_count"] == 6
+            and s["edge_count"] == 5 for s in body["snapshots"]),
+        str(body),
+    )
+
+    status, snap1 = request("GET", "/graph/snapshots/1")
+    names1 = {s["name"] for s in snap1["services"]}
+    deps = {s["name"]: s["dependencies"] for s in snap1["services"]}
+    check("historical revision 1 readable", status == 200 and names1 == {"A", "B", "C", "D", "X", "Y"}, str(snap1))
+    check("historical revision 1 topology exact", deps.get("X") == ["Y"] and deps.get("A") == ["B", "C"], str(snap1))
+
+    status, body = request("GET", "/graph/snapshots/999")
+    check("unknown revision -> 404", status == 404 and body["error"] == "unknown_revision", str(body))
+
+    # Rollback request needs the revision the caller observed.
+    status, body = request("POST", "/graph/rollback",
+                           {"target_revision": 1, "expected_revision": 1})
+    check("stale expected_revision -> 409 revision_conflict",
+          status == 409 and body["error"] == "revision_conflict"
+          and body["current_revision"] == 2, str(body))
+    _, alerts = request("GET", "/alerts")
+    check("refused rollback did not change the graph", alerts["graph_revision"] == 2, str(alerts))
+
+    status, body = request("POST", "/graph/rollback",
+                           {"target_revision": 2, "expected_revision": 2})
+    check("current/younger target -> 409 invalid_rollback_target", status == 409, str(body))
+
+    status, body = request("POST", "/graph/rollback",
+                           {"target_revision": 7, "expected_revision": 2})
+    check("unknown target -> 404", status == 404 and body["error"] == "unknown_revision", str(body))
+
+    status, body = request("POST", "/graph/rollback",
+                           {"target_revision": 1, "expected_revision": 2})
+    check("rollback accepted", status == 200 and body["accepted"] is True, str(body))
+    check("rollback generates a new increasing revision",
+          body["revision"] == 3 and body["target_revision"] == 1, str(body))
+    check("rollback reports restored topology size",
+          body["service_count"] == 6 and body["edge_count"] == 5, str(body))
+
+    status, graph = request("GET", "/graph")
+    check("current graph is the restored v1 topology",
+          graph["revision"] == 3 and graph["version"] == "v1"
+          and {s["name"] for s in graph["services"]} == names1, str(graph))
+
+    # Fault states and seq must keep their *current* values (D up/seq 2,
+    # B down/seq 8, Y down/seq 4 from before it was dropped).
+    _, alerts = request("GET", "/alerts")
+    down = set(alerts["down_services"])
+    check("rollback keeps current fault states (D recovered stays up)",
+          "D" not in down and "B" in down, str(alerts))
+    check("re-added Y resurfaces with its preserved state", "Y" in down, str(alerts))
+    check("rollback reclassifies /alerts against the restored graph immediately",
+          alerts["graph_revision"] == 3
+          and {f["service"] for f in alerts["suppressed_faults"]} == {"A", "X"}
+          and {f["service"] for f in alerts["actionable_faults"]} == {"B", "Y"},
+          str(alerts))
+
+    status, body = request("POST", "/reports", {"service": "B", "seq": 8, "status": "fault"})
+    check("rollback did not roll seq back (seq 8 still current)",
+          status == 200 and body["duplicate"] is True, str(body))
+    status, _ = request("POST", "/reports", {"service": "D", "seq": 2, "status": "recover"})
+    check("rollback did not roll seq back for recovered D (seq 2 idempotent)", status == 200)
+
+    # The rollback itself is archived immutably and is a valid rollback target.
+    status, body = request("GET", "/graph/snapshots")
+    check("snapshot list now has 3 revisions with rollback metadata",
+          [s["revision"] for s in body["snapshots"]] == [3, 2, 1]
+          and body["snapshots"][0]["operation"] == "rollback"
+          and body["snapshots"][0]["source_revision"] == 1, str(body))
+    status, body = request("POST", "/graph/rollback",
+                           {"target_revision": 3, "expected_revision": 3})
+    check("cannot roll back to the current revision", status == 409, str(body))
+    status, body = request("POST", "/graph/rollback",
+                           {"target_revision": 2, "expected_revision": 3})
+    check("can roll forward to a later archived revision as a new revision",
+          status == 200 and body["revision"] == 4, str(body))
+
+    # Bad payloads are rejected by request validation.
+    status, _ = request("POST", "/graph/rollback",
+                        {"target_revision": 0, "expected_revision": 4})
+    check("non-positive target -> 422", status == 422)
+    status, _ = request("POST", "/graph/rollback", {"target_revision": 1})
+    check("missing expected_revision -> 422", status == 422)
+
+
+def test_rollback_concurrency() -> None:
+    print("[T7] rollback concurrency & atomicity")
+    reset()
+    request("POST", "/graph", GRAPH_V1)  # rev 1
+
+    # 7a: two rollbacks with the same expected revision race; exactly one wins.
+    request("POST", "/graph", GRAPH_V2)  # rev 2
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(request, "POST", "/graph/rollback",
+                            {"target_revision": 1, "expected_revision": 2})
+                for _ in range(2)]
+        race = [f.result() for f in futs]
+    wins = [b for st, b in race if st == 200]
+    conflicts = [b for st, b in race if st == 409]
+    check("same-expected rollback race: exactly one commits",
+          len(wins) == 1 and len(conflicts) == 1, str(race))
+    check("loser sees revision_conflict",
+          conflicts and conflicts[0]["error"] == "revision_conflict", str(race))
+    _, graph = request("GET", "/graph")
+    check("winning rollback revision is exactly expected+1",
+          graph["revision"] == 3 and wins[0]["revision"] == 3, str(graph))
+    _, snaps = request("GET", "/graph/snapshots")
+    check("exactly one snapshot per committed revision",
+          sorted(s["revision"] for s in snaps["snapshots"]) == [1, 2, 3], str(snaps))
+
+    # 7b: replacement racing a rollback with a now-stale expectation.
+    request("POST", "/graph", GRAPH_V1)  # rev 4
+    _, graph = request("GET", "/graph")
+    observed = graph["revision"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replace_fut = pool.submit(request, "POST", "/graph", GRAPH_V2)
+        rollback_fut = pool.submit(request, "POST", "/graph/rollback",
+                                   {"target_revision": 1, "expected_revision": observed})
+        rep, rb = replace_fut.result(), rollback_fut.result()
+    # Whichever order they commit in, the rollback may only succeed if it
+    # actually ran before the replacement; the committed state must be a
+    # single coherent revision and history must remain gapless.
+    _, graph = request("GET", "/graph")
+    _, snaps = request("GET", "/graph/snapshots")
+    revs = sorted(s["revision"] for s in snaps["snapshots"])
+    check("replace/rollback race leaves a coherent current revision",
+          graph["revision"] == max(revs), str(graph))
+    check("replace/rollback race leaves gapless history",
+          revs == list(range(1, graph["revision"] + 1)), str(revs))
+    check("rollback outcome is either committed or revision_conflict",
+          rb[0] in (200, 409), str(rb))
+
+    # 7c: rollback interleaved with reads: every /alerts snapshot matches one
+    # committed revision and a single node/edge set.
+    request("POST", "/graph", GRAPH_V1)
+    _, start = request("GET", "/graph/snapshots")
+    base = start["current_revision"]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        writers = [
+            pool.submit(request, "POST", "/graph/rollback",
+                        {"target_revision": 1, "expected_revision": base + i})
+            for i in range(4)
+        ]
+        readers = [pool.submit(request, "GET", "/alerts") for _ in range(40)]
+        for f in writers:
+            f.result()
+        reads = [f.result() for f in readers]
+
+    consistent = True
+    for st, body in reads:
+        if st != 200:
+            consistent = False
+            break
+        nodes = set(body["services"])
+        classified = (set(body["down_services"]) | set(body["unreported_services"])
+                      | set(body["healthy_services"]))
+        action = {f["service"] for f in body["actionable_faults"]}
+        supp = {f["service"] for f in body["suppressed_faults"]}
+        if classified != nodes or action | supp != set(body["down_services"]) \
+                or action & supp:
+            consistent = False
+    check("every read during concurrent rollbacks is a single-revision snapshot",
+          consistent, str(reads[:2]))
+
+    # 7d: reports racing a rollback that drops the reported service.  Either
+    # the report is accepted before the rollback (state preserved by name) or
+    # rejected with 404 after it; both are consistent, never a torn state.
+    request("POST", "/graph", GRAPH_V1)  # revision ids keep increasing
+    _, snaps = request("GET", "/graph/snapshots")
+    current = snaps["current_revision"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        rollback_fut = pool.submit(request, "POST", "/graph/rollback",
+                                   {"target_revision": 2, "expected_revision": current})
+        report_fut = pool.submit(request, "POST", "/reports",
+                                 {"service": "Y", "seq": 9, "status": "fault"})
+        rb, rp = rollback_fut.result(), report_fut.result()
+    check("rollback alongside report: rollback committed", rb[0] == 200, str(rb))
+    check("rollback alongside report: report accepted or unknown-service",
+          rp[0] in (200, 404), str(rp))
+    status, alerts = request("GET", "/alerts")
+    down = set(alerts["down_services"])
+    check("torn state impossible: Y state consistent with its report outcome",
+          (rp[0] == 200) == ("Y" in down) or "Y" not in alerts["services"],
+          f"{rp} {alerts}")
+
+
 def main() -> int:
     print(f"Self-test against {BASE_URL}\n")
     try:
@@ -467,6 +672,8 @@ def main() -> int:
     test_suppression()
     test_graph_replace_preserves_state()
     test_concurrency()
+    test_graph_rollback()
+    test_rollback_concurrency()
 
     print(f"\n{'-' * 60}\nPASS={PASS} FAIL={FAIL}")
     if FAIL:

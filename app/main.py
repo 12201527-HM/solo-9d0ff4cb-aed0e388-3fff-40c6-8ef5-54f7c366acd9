@@ -7,8 +7,25 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .database import close_connection, get_connection, init_db, write_tx
-from .errors import GraphError, NoGraph, ReportConflict, UnknownService
-from .graph_service import classify_alerts, get_graph, replace_graph
+from .errors import (
+    GraphError,
+    InvalidRollbackTarget,
+    NoGraph,
+    ReportConflict,
+    RevisionConflict,
+    SnapshotIntegrityError,
+    UnknownRevision,
+    UnknownService,
+)
+from .graph_service import (
+    archive_legacy_graph,
+    classify_alerts,
+    get_graph,
+    get_snapshot,
+    list_snapshots,
+    replace_graph,
+    rollback_graph,
+)
 from .report_service import submit_report
 from .schemas import (
     AlertsResponse,
@@ -17,21 +34,30 @@ from .schemas import (
     ReplaceResponse,
     ReportPayload,
     ReportResponse,
+    RollbackPayload,
+    RollbackResponse,
+    SnapshotListResponse,
+    SnapshotResponse,
 )
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    try:
+        archive_legacy_graph()
+    finally:
+        close_connection()
     yield
 
 
 app = FastAPI(
     title="Dependency Alert API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Service dependency graph + fault/recovery reports with monotonic "
-        "sequence numbers and upstream-root-cause alert suppression."
+        "sequence numbers, upstream-root-cause alert suppression and "
+        "revisioned, atomically archived graph rollback."
     ),
     lifespan=lifespan,
 )
@@ -79,6 +105,43 @@ async def _no_graph(_: Request, exc: NoGraph):
     )
 
 
+@app.exception_handler(RevisionConflict)
+async def _revision_conflict(_: Request, exc: RevisionConflict):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": exc.code,
+            "detail": str(exc),
+            "expected_revision": exc.expected_revision,
+            "current_revision": exc.current_revision,
+        },
+    )
+
+
+@app.exception_handler(UnknownRevision)
+async def _unknown_revision(_: Request, exc: UnknownRevision):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": exc.code, "detail": str(exc)},
+    )
+
+
+@app.exception_handler(InvalidRollbackTarget)
+async def _invalid_target(_: Request, exc: InvalidRollbackTarget):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": exc.code, "detail": str(exc)},
+    )
+
+
+@app.exception_handler(SnapshotIntegrityError)
+async def _snapshot_integrity(_: Request, exc: SnapshotIntegrityError):
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": exc.code, "detail": str(exc)},
+    )
+
+
 @app.post("/graph", response_model=ReplaceResponse, status_code=200)
 def put_graph(payload: GraphPayload) -> ReplaceResponse:
     """Replace the **whole** dependency graph.
@@ -94,6 +157,31 @@ def put_graph(payload: GraphPayload) -> ReplaceResponse:
 def read_graph() -> GraphResponse:
     """Return the currently committed graph."""
     return get_graph()
+
+
+@app.post("/graph/rollback", response_model=RollbackResponse, status_code=200)
+def rollback(payload: RollbackPayload) -> RollbackResponse:
+    """Restore nodes/edges from a historical revision as a new revision.
+
+    ``expected_revision`` must equal the currently committed revision,
+    otherwise the request fails with ``409 revision_conflict`` (someone else
+    swapped the graph meanwhile).  Fault states and per-service seq numbers
+    are **not** restored: they keep their current values, and services that
+    re-enter the graph follow the normal by-name state-preservation rule.
+    """
+    return RollbackResponse(**rollback_graph(payload))
+
+
+@app.get("/graph/snapshots", response_model=SnapshotListResponse)
+def read_snapshots() -> SnapshotListResponse:
+    """List immutable archived graph revisions, newest first."""
+    return SnapshotListResponse(**list_snapshots())
+
+
+@app.get("/graph/snapshots/{revision}", response_model=SnapshotResponse)
+def read_snapshot(revision: int) -> SnapshotResponse:
+    """Return one archived graph revision (never changes once committed)."""
+    return SnapshotResponse(**get_snapshot(revision))
 
 
 @app.post("/reports", response_model=ReportResponse, status_code=200)
@@ -117,6 +205,9 @@ def admin_reset() -> dict:
         conn.execute("DELETE FROM edges")
         conn.execute("DELETE FROM nodes")
         conn.execute("DELETE FROM graph_meta")
+        conn.execute("DELETE FROM snapshot_edges")
+        conn.execute("DELETE FROM snapshot_nodes")
+        conn.execute("DELETE FROM graph_snapshots")
     return {"reset": True}
 
 

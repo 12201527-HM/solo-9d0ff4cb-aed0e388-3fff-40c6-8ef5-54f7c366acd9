@@ -59,6 +59,49 @@ CREATE TABLE IF NOT EXISTS events (
     applied         INTEGER NOT NULL,
     recorded_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+-- Immutable graph history.  A snapshot row and its nodes/edges are written in
+-- the same transaction as the graph swap that created the revision, so a
+-- committed revision always has exactly one complete snapshot.
+CREATE TABLE IF NOT EXISTS graph_snapshots (
+    revision        INTEGER PRIMARY KEY,
+    version         TEXT,
+    committed_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    operation       TEXT NOT NULL
+                    CHECK (operation IN ('replace', 'rollback', 'legacy_import')),
+    source_revision INTEGER,
+    service_count   INTEGER NOT NULL,
+    edge_count      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_nodes (
+    revision        INTEGER NOT NULL
+                    REFERENCES graph_snapshots(revision) ON DELETE CASCADE,
+    service         TEXT NOT NULL,
+    PRIMARY KEY (revision, service)
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_edges (
+    revision        INTEGER NOT NULL
+                    REFERENCES graph_snapshots(revision) ON DELETE CASCADE,
+    upstream        TEXT NOT NULL,
+    downstream      TEXT NOT NULL,
+    PRIMARY KEY (revision, upstream, downstream)
+);
+
+-- Archived revisions are immutable: rows may be inserted (once) and deleted
+-- only through an explicit admin reset, but never rewritten.
+CREATE TRIGGER IF NOT EXISTS graph_snapshots_immutable
+BEFORE UPDATE ON graph_snapshots
+BEGIN SELECT RAISE(ABORT, 'graph snapshots are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS snapshot_nodes_immutable
+BEFORE UPDATE ON snapshot_nodes
+BEGIN SELECT RAISE(ABORT, 'graph snapshots are immutable'); END;
+
+CREATE TRIGGER IF NOT EXISTS snapshot_edges_immutable
+BEFORE UPDATE ON snapshot_edges
+BEGIN SELECT RAISE(ABORT, 'graph snapshots are immutable'); END;
 """
 
 _local = threading.local()

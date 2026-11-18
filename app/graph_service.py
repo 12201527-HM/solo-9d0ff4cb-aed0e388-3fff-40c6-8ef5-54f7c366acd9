@@ -5,8 +5,15 @@ import sqlite3
 from collections import deque
 
 from .database import read_tx, write_tx
-from .errors import GraphError, NoGraph
-from .schemas import GraphPayload, GraphResponse, ServiceIn
+from .errors import (
+    GraphError,
+    InvalidRollbackTarget,
+    NoGraph,
+    RevisionConflict,
+    SnapshotIntegrityError,
+    UnknownRevision,
+)
+from .schemas import GraphPayload, GraphResponse, RollbackPayload, ServiceIn
 
 # ---------------------------------------------------------------------------
 # Validation
@@ -87,17 +94,118 @@ def _ensure_acyclic(nodes: list[str], upstream: dict[str, list[str]]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Replacement
+# Replacement / rollback
 # ---------------------------------------------------------------------------
 
 
+def _edge_rows(upstream: dict[str, list[str]]) -> list[tuple[str, str]]:
+    return [
+        (up, downstream)
+        for downstream, deps in upstream.items()
+        for up in deps
+    ]
+
+
+def _write_snapshot(
+    conn: sqlite3.Connection,
+    revision: int,
+    version: str | None,
+    operation: str,
+    source_revision: int | None,
+    nodes: list[str],
+    upstream: dict[str, list[str]],
+    committed_at: str | None = None,
+) -> tuple[int, str]:
+    """Insert one immutable snapshot; caller already holds the write txn.
+
+    Returns ``(edge_count, committed_at)`` so the live graph metadata can be
+    stamped with exactly the same time as its archived copy.
+    """
+    edges = _edge_rows(upstream)
+    if committed_at is None:
+        conn.execute(
+            "INSERT INTO graph_snapshots "
+            "(revision, version, operation, source_revision, service_count, edge_count) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (revision, version, operation, source_revision, len(nodes), len(edges)),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO graph_snapshots "
+            "(revision, version, operation, source_revision, service_count, "
+            "edge_count, committed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                revision,
+                version,
+                operation,
+                source_revision,
+                len(nodes),
+                len(edges),
+                committed_at,
+            ),
+        )
+    conn.executemany(
+        "INSERT INTO snapshot_nodes (revision, service) VALUES (?, ?)",
+        [(revision, n) for n in nodes],
+    )
+    conn.executemany(
+        "INSERT INTO snapshot_edges (revision, upstream, downstream) VALUES (?, ?, ?)",
+        [(revision, up, down) for up, down in edges],
+    )
+    stored_at = conn.execute(
+        "SELECT committed_at FROM graph_snapshots WHERE revision = ?", (revision,)
+    ).fetchone()["committed_at"]
+    return len(edges), stored_at
+
+
+def _replace_current_graph(
+    conn: sqlite3.Connection,
+    revision: int,
+    version: str | None,
+    committed_at: str,
+    nodes: list[str],
+    upstream: dict[str, list[str]],
+) -> None:
+    """Swap the live graph tables; caller already holds the write txn."""
+    conn.execute("DELETE FROM edges")
+    conn.execute("DELETE FROM nodes")
+    conn.executemany(
+        "INSERT INTO nodes (service, revision) VALUES (?, ?)",
+        [(n, revision) for n in nodes],
+    )
+    conn.executemany(
+        "INSERT INTO edges (revision, upstream, downstream) VALUES (?, ?, ?)",
+        [(revision, up, down) for up, down in _edge_rows(upstream)],
+    )
+    conn.execute(
+        "INSERT INTO graph_meta (id, revision, version) VALUES (1, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, "
+        "version = excluded.version, committed_at = ?",
+        (revision, version, committed_at),
+    )
+
+
+def _preserved_state(conn: sqlite3.Connection, nodes: list[str]) -> list[str]:
+    if not nodes:
+        return []
+    return [
+        r["service"]
+        for r in conn.execute(
+            "SELECT service FROM service_state WHERE service IN (%s) ORDER BY service"
+            % ",".join("?" * len(nodes)),
+            nodes,
+        )
+    ]
+
+
 def replace_graph(payload: GraphPayload) -> dict:
-    """Atomically replace the whole graph.
+    """Atomically replace the whole graph and archive its revision.
 
     Service-state rows (up/down + last seq) are keyed by service name and live
     outside the graph tables, so states of same-named services survive a
-    replacement.  The swap of nodes/edges/meta happens in one write
-    transaction and is therefore all-or-nothing.
+    replacement.  The swap of nodes/edges/meta and the immutable snapshot of
+    the new revision happen in one write transaction: a failure leaves neither
+    a new graph nor a partial snapshot behind.
     """
     nodes, upstream = validate_graph(payload)
 
@@ -105,42 +213,138 @@ def replace_graph(payload: GraphPayload) -> dict:
         row = conn.execute("SELECT revision FROM graph_meta WHERE id = 1").fetchone()
         new_revision = (row["revision"] + 1) if row else 1
 
-        conn.execute("DELETE FROM edges")
-        conn.execute("DELETE FROM nodes")
-        conn.executemany(
-            "INSERT INTO nodes (service, revision) VALUES (?, ?)",
-            [(n, new_revision) for n in nodes],
+        edge_count, committed_at = _write_snapshot(
+            conn, new_revision, payload.version, "replace", None, nodes, upstream
         )
-        edge_rows = [
-            (new_revision, up, downstream)
-            for downstream, deps in upstream.items()
-            for up in deps
-        ]
-        conn.executemany(
-            "INSERT INTO edges (revision, upstream, downstream) VALUES (?, ?, ?)",
-            edge_rows,
+        _replace_current_graph(
+            conn, new_revision, payload.version, committed_at, nodes, upstream
         )
-        conn.execute(
-            "INSERT INTO graph_meta (id, revision, version) VALUES (1, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, "
-            "version = excluded.version, "
-            "committed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-            (new_revision, payload.version),
-        )
-        preserved = [
-            r["service"]
-            for r in conn.execute(
-                "SELECT service FROM service_state WHERE service IN (%s) ORDER BY service"
-                % ",".join("?" * len(nodes)),
-                nodes,
-            )
-        ]
+        preserved = _preserved_state(conn, nodes)
+
     return {
         "accepted": True,
         "revision": new_revision,
         "version": payload.version,
         "service_count": len(nodes),
-        "edge_count": len(edge_rows),
+        "edge_count": edge_count,
+        "preserved_state": preserved,
+    }
+
+
+def _load_snapshot(
+    conn: sqlite3.Connection, revision: int
+) -> tuple[sqlite3.Row, list[str], dict[str, list[str]]]:
+    """Load and integrity-check one historical snapshot."""
+    meta = conn.execute(
+        "SELECT revision, version, committed_at, operation, source_revision, "
+        "service_count, edge_count FROM graph_snapshots WHERE revision = ?",
+        (revision,),
+    ).fetchone()
+    if meta is None:
+        raise UnknownRevision(f"no stored snapshot for graph revision {revision}")
+
+    nodes = [
+        r["service"]
+        for r in conn.execute(
+            "SELECT service FROM snapshot_nodes WHERE revision = ? ORDER BY service",
+            (revision,),
+        )
+    ]
+    upstream: dict[str, list[str]] = {n: [] for n in nodes}
+    edge_rows = list(
+        conn.execute(
+            "SELECT upstream, downstream FROM snapshot_edges WHERE revision = ? "
+            "ORDER BY upstream, downstream",
+            (revision,),
+        )
+    )
+    if (
+        len(nodes) != meta["service_count"]
+        or len(edge_rows) != meta["edge_count"]
+        or len(upstream) != len(nodes)
+    ):
+        raise SnapshotIntegrityError(
+            f"snapshot {revision} is incomplete: metadata says "
+            f"{meta['service_count']} nodes / {meta['edge_count']} edges, "
+            f"stored {len(nodes)} nodes / {len(edge_rows)} edges"
+        )
+    for edge in edge_rows:
+        up, down = edge["upstream"], edge["downstream"]
+        if up not in upstream or down not in upstream or up == down:
+            raise SnapshotIntegrityError(
+                f"snapshot {revision} has an invalid edge {up!r}->{down!r}"
+            )
+        upstream[down].append(up)
+
+    try:
+        _ensure_acyclic(nodes, upstream)
+    except GraphError as exc:
+        raise SnapshotIntegrityError(
+            f"snapshot {revision} is not a valid DAG: {exc}"
+        ) from exc
+    return meta, nodes, upstream
+
+
+def rollback_graph(payload: RollbackPayload) -> dict:
+    """Restore nodes and edges from a historical revision as a new revision.
+
+    ``expected_revision`` is the revision the caller observed.  It is compared
+    against the committed revision *inside* the write transaction, so a graph
+    replacement that committed in between makes the rollback fail with 409
+    instead of silently overwriting the newer graph.
+
+    Only topology (nodes/edges) is restored.  ``service_state`` (fault status
+    and per-service last seq) is never touched, and states of services that
+    re-enter the graph keep the usual by-name preservation semantics.
+    """
+    with write_tx() as conn:
+        meta = conn.execute("SELECT revision FROM graph_meta WHERE id = 1").fetchone()
+        if meta is None:
+            raise NoGraph("no dependency graph has been committed yet")
+        current_revision = meta["revision"]
+
+        if payload.expected_revision != current_revision:
+            raise RevisionConflict(
+                f"expected current revision {payload.expected_revision}, "
+                f"but current revision is {current_revision}; rollback refused",
+                current_revision=current_revision,
+                expected_revision=payload.expected_revision,
+            )
+
+        # Resolve the target snapshot first: an absent revision is a 404,
+        # regardless of how it compares to the current revision.
+        target_meta, nodes, upstream = _load_snapshot(
+            conn, payload.target_revision
+        )
+        if payload.target_revision >= current_revision:
+            raise InvalidRollbackTarget(
+                f"revision {payload.target_revision} is not an earlier revision "
+                f"(current is {current_revision}); rollback would not restore history"
+            )
+
+        new_revision = current_revision + 1
+        version = target_meta["version"]
+        edge_count, committed_at = _write_snapshot(
+            conn,
+            new_revision,
+            version,
+            "rollback",
+            payload.target_revision,
+            nodes,
+            upstream,
+        )
+        _replace_current_graph(
+            conn, new_revision, version, committed_at, nodes, upstream
+        )
+        preserved = _preserved_state(conn, nodes)
+
+    return {
+        "accepted": True,
+        "revision": new_revision,
+        "version": version,
+        "target_revision": payload.target_revision,
+        "service_count": len(nodes),
+        "edge_count": edge_count,
         "preserved_state": preserved,
     }
 
@@ -181,6 +385,98 @@ def get_graph() -> GraphResponse:
         committed_at=meta["committed_at"],
         services=services,
     )
+
+
+def list_snapshots() -> dict:
+    """List all stored revisions (newest first) from one committed snapshot."""
+    with read_tx() as conn:
+        meta = conn.execute("SELECT revision FROM graph_meta WHERE id = 1").fetchone()
+        if meta is None:
+            raise NoGraph("no dependency graph has been committed yet")
+        rows = conn.execute(
+            "SELECT revision, version, committed_at, operation, source_revision, "
+            "service_count, edge_count FROM graph_snapshots ORDER BY revision DESC"
+        ).fetchall()
+    return {
+        "current_revision": meta["revision"],
+        "snapshots": [
+            {
+                "revision": r["revision"],
+                "version": r["version"],
+                "committed_at": r["committed_at"],
+                "operation": r["operation"],
+                "source_revision": r["source_revision"],
+                "service_count": r["service_count"],
+                "edge_count": r["edge_count"],
+            }
+            for r in rows
+        ],
+    }
+
+
+def get_snapshot(revision: int) -> dict:
+    """Return one historical revision's topology (read-only)."""
+    with read_tx() as conn:
+        meta, _, upstream = _load_snapshot(conn, revision)
+        services = [
+            ServiceIn(name=name, dependencies=sorted(deps))
+            for name, deps in sorted(upstream.items())
+        ]
+    return {
+        "revision": meta["revision"],
+        "version": meta["version"],
+        "committed_at": meta["committed_at"],
+        "operation": meta["operation"],
+        "source_revision": meta["source_revision"],
+        "services": services,
+    }
+
+
+def archive_legacy_graph() -> dict:
+    """Archive the current graph once when upgrading a pre-snapshot database.
+
+    Only the *currently committed* graph is stored, under its actual
+    revision, marked ``legacy_import``.  No earlier revision is invented.
+    Runs in the usual write transaction, so it is a no-op if a snapshot for
+    the current revision already exists (including under concurrent startup).
+    """
+    with write_tx() as conn:
+        meta = conn.execute(
+            "SELECT revision, version, committed_at FROM graph_meta WHERE id = 1"
+        ).fetchone()
+        if meta is None:
+            return {"imported": False, "revision": None}
+        revision = meta["revision"]
+        present = conn.execute(
+            "SELECT 1 FROM graph_snapshots WHERE revision = ?", (revision,)
+        ).fetchone()
+        if present is not None:
+            return {"imported": False, "revision": revision}
+
+        nodes = [
+            r["service"]
+            for r in conn.execute("SELECT service FROM nodes ORDER BY service")
+        ]
+        upstream: dict[str, list[str]] = {n: [] for n in nodes}
+        for r in conn.execute(
+            "SELECT upstream, downstream FROM edges ORDER BY upstream, downstream"
+        ):
+            if r["downstream"] not in upstream or r["upstream"] not in upstream:
+                raise SnapshotIntegrityError(
+                    "current graph is inconsistent; refusing to archive it"
+                )
+            upstream[r["downstream"]].append(r["upstream"])
+        _write_snapshot(
+            conn,
+            revision,
+            meta["version"],
+            "legacy_import",
+            None,
+            nodes,
+            upstream,
+            committed_at=meta["committed_at"],
+        )
+    return {"imported": True, "revision": revision}
 
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 Status = Literal["fault", "recover"]
+GraphOperation = Literal["replace", "rollback", "legacy_import"]
 
 
 class ServiceIn(BaseModel):
@@ -83,3 +84,53 @@ class ReplaceResponse(BaseModel):
     service_count: int
     edge_count: int
     preserved_state: list[str]
+
+
+class RollbackPayload(BaseModel):
+    target_revision: int = Field(
+        ...,
+        gt=0,
+        description="Historical graph revision whose nodes and edges are restored",
+    )
+    expected_revision: int = Field(
+        ...,
+        gt=0,
+        description=(
+            "The revision the caller currently observes; the rollback is "
+            "rejected if the graph has changed since (optimistic concurrency)"
+        ),
+    )
+
+
+class RollbackResponse(BaseModel):
+    accepted: bool
+    revision: int
+    version: Optional[str]
+    target_revision: int
+    service_count: int
+    edge_count: int
+    preserved_state: list[str]
+
+
+class GraphSnapshotMeta(BaseModel):
+    revision: int
+    version: Optional[str]
+    committed_at: Optional[str]
+    operation: GraphOperation
+    source_revision: Optional[int]
+    service_count: int
+    edge_count: int
+
+
+class SnapshotListResponse(BaseModel):
+    current_revision: int
+    snapshots: list[GraphSnapshotMeta]
+
+
+class SnapshotResponse(BaseModel):
+    revision: int
+    version: Optional[str]
+    committed_at: Optional[str]
+    operation: GraphOperation
+    source_revision: Optional[int]
+    services: list[ServiceIn]
